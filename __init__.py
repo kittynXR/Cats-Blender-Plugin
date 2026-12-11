@@ -1,16 +1,55 @@
 # MIT License
 
-CATS_VERSION = "5.2.1.0"
+CATS_VERSION = "5.3.0.0"
 dev_branch = False
 
-# Each release line declares the Blender versions it has actually been tested
-# against.  The upper bound is exclusive so this release cannot silently be
-# enabled on a future Blender API.
-BLENDER_VERSION_MIN = (5, 2, 0)
-BLENDER_VERSION_MAX = (5, 3, 0)
+BLENDER_VERSION_MIN = (5, 1, 0)
 
 import os
+import pathlib
 import sys
+from importlib.util import find_spec
+from operator import attrgetter
+
+is_reloading = "bpy" in locals()
+import bpy
+
+
+def check_blender_compatibility(api):
+    """Check core dependencies without touching the scene or registering classes."""
+    if api.app.version < BLENDER_VERSION_MIN:
+        minimum = '.'.join(map(str, BLENDER_VERSION_MIN))
+        raise ImportError(
+            f'CATS {CATS_VERSION} requires Blender {minimum} or newer. '
+            f'Current Blender is {api.app.version_string}.'
+        )
+
+    # Decorators use deferred properties during import. Class registration,
+    # per-user storage and the settings timer are required on every enable.
+    required = (
+        'types.Operator', 'types.Panel', 'types.Scene',
+        'props._PropertyDeferred', 'props.BoolProperty', 'props.EnumProperty',
+        'props.FloatProperty', 'props.IntProperty', 'props.StringProperty',
+        'props.CollectionProperty', 'props.PointerProperty',
+        'utils.register_class', 'utils.unregister_class', 'utils.user_resource',
+        'app.timers.register', 'app.timers.unregister', 'app.timers.is_registered',
+    )
+    missing = []
+    for name in required:
+        try:
+            if callable(attrgetter(name)(api)):
+                continue
+        except AttributeError:
+            pass
+        missing.append('bpy.' + name)
+    if missing:
+        raise ImportError(
+            f'CATS {CATS_VERSION} cannot load in Blender {api.app.version_string}. '
+            f'Missing required APIs: {", ".join(missing)}'
+        )
+
+
+check_blender_compatibility(bpy)
 
 # Append bundled tools to sys.path before importing mmd_tools_local.  Blender
 # can call register/unregister more than once without re-importing this module,
@@ -25,18 +64,7 @@ def _ensure_external_tools_path():
 
 _ensure_external_tools_path()
 
-import pathlib
-
-from importlib.util import find_spec
-
 from . import globs
-
-# Check if cats is reloading or started fresh
-if "bpy" not in locals():
-    import bpy
-    is_reloading = False
-else:
-    is_reloading = True
 
 # Load or reload all cats modules
 if not is_reloading:
@@ -102,16 +130,6 @@ def remove_corrupted_files():
         )
 
 
-def check_unsupported_blender_versions():
-    if not BLENDER_VERSION_MIN <= bpy.app.version < BLENDER_VERSION_MAX:
-        minimum = '.'.join(str(part) for part in BLENDER_VERSION_MIN)
-        maximum = '.'.join(str(part) for part in BLENDER_VERSION_MAX)
-        sys.tracebacklimit = 0
-        raise ImportError(
-            f'CATS {CATS_VERSION} supports {minimum} <= Blender < {maximum}; '
-            f'current Blender is {bpy.app.version_string}.'
-        )
-
 def set_cats_version_string():
     version_parts = CATS_VERSION.split(".")
 
@@ -134,10 +152,9 @@ def set_cats_version_string():
 def register():
     print("\n### Loading CATS...")
 
+    # Blender may re-enable a cached module without importing it again.
+    check_blender_compatibility(bpy)
     _ensure_external_tools_path()
-
-    # Check for unsupported Blender versions
-    check_unsupported_blender_versions()
 
     # Check for faulty CATS installations
     remove_corrupted_files()
@@ -210,11 +227,18 @@ def register():
         tools.common.get_user_preferences().view.use_international_fonts = True
     else:
         pass  # From 2.83 on this is no longer needed
-    tools.common.get_user_preferences().filepaths.use_file_compression = True
-    bpy.context.window_manager.addon_support = {'OFFICIAL', 'COMMUNITY'}
+    filepaths = getattr(tools.common.get_user_preferences(), 'filepaths', None)
+    if hasattr(filepaths, 'use_file_compression'):
+        filepaths.use_file_compression = True
+    if hasattr(bpy.context.window_manager, 'addon_support'):
+        bpy.context.window_manager.addon_support = {'OFFICIAL', 'COMMUNITY'}
 
     # Add shapekey button to shapekey menu
-    bpy.types.MESH_MT_shape_key_context_menu.append(tools.shapekey.addToShapekeyMenu)
+    menu = getattr(bpy.types, 'MESH_MT_shape_key_context_menu', None)
+    if callable(getattr(menu, 'append', None)) and callable(getattr(menu, 'remove', None)):
+        menu.append(tools.shapekey.addToShapekeyMenu)
+    else:
+        print('CATS: Blender shape key context menu unavailable. Skipping shortcuts.')
 
     # Apply the settings after a short time, because you can't change checkboxes during register process
     tools.settings.start_apply_settings_timer()

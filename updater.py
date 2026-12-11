@@ -404,7 +404,6 @@ def check_for_update_background(check_on_startup=False):
 
     thread = Thread(
         target=_fetch_update_worker,
-        args=(_release_series(),),
         daemon=True,
     )
     thread.start()
@@ -445,9 +444,9 @@ def _complete_update_check():
     finish_update_checking()
 
 
-def _release_series(blender_version=None):
-    blender_version = blender_version or bpy.app.version
-    return f"{blender_version[0]}.{blender_version[1]}."
+# Older CATS builds have Blender-specific upper bounds. Starting with
+# 5.3.0, stable releases share a single update stream across Blender versions.
+_FIRST_SHARED_RELEASE = (5, 3, 0)
 
 
 def _normalize_release_tag(tag):
@@ -484,7 +483,7 @@ def _download_github_releases():
     return data
 
 
-def _build_version_list(data, series):
+def _build_version_list(data):
     releases = []
     for release in data:
         if (not isinstance(release, dict)
@@ -492,7 +491,8 @@ def _build_version_list(data, series):
                 or release.get('prerelease')):
             continue
         normalized_tag = _normalize_release_tag(release.get('tag_name'))
-        if not normalized_tag or not normalized_tag.startswith(series):
+        version = _version_tuple(normalized_tag)
+        if version < _FIRST_SHARED_RELEASE:
             continue
         zipball_url = release.get('zipball_url')
         if not isinstance(zipball_url, str) or not zipball_url:
@@ -504,7 +504,7 @@ def _build_version_list(data, series):
         if not isinstance(body, str):
             body = ''
         releases.append((
-            _version_tuple(normalized_tag),
+            version,
             normalized_tag,
             [
                 zipball_url,
@@ -517,11 +517,11 @@ def _build_version_list(data, series):
     return OrderedDict((tag, metadata) for _, tag, metadata in releases)
 
 
-def _fetch_update_worker(series):
+def _fetch_update_worker():
     """Network-only worker. Blender API changes are deferred to the timer."""
     try:
         data = _download_github_releases()
-        result = _build_version_list(data, series)
+        result = _build_version_list(data)
         _update_result_queue.put((result, None))
     except Exception as error:
         _update_result_queue.put((None, str(error)))
@@ -546,11 +546,11 @@ def _poll_update_result():
 
 
 def get_github_releases(repo):
-    """Fetch releases synchronously and keep only the active Blender series."""
+    """Fetch stable releases synchronously using the same filter as the worker."""
     global version_list
     if fake_update:
         print('FAKE INSTALL!')
-        series = _release_series()
+        series = '.'.join(CATS_VERSION.split('.')[:2]) + '.'
         version_list = OrderedDict((
             (series + '99.99', ['', 'Put exciting new stuff here', 'Today']),
             (series + '98.0', ['', 'Nothing new to see', 'A week ago probably']),
@@ -563,7 +563,7 @@ def get_github_releases(repo):
         print(f'URL ERROR: {error}')
         version_list = OrderedDict()
         return False
-    version_list = _build_version_list(data, _release_series())
+    version_list = _build_version_list(data)
     return True
 
 
